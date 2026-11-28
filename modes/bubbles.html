@@ -1,0 +1,193 @@
+<!doctype html><html lang="en"><head><script>(function(){var g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t,a){if(t==='webgl'||t==='webgl2'||t==='experimental-webgl'){a=Object.assign({},a||{},{preserveDrawingBuffer:true});}return g.call(this,t,a);};})();</script><script>(function(){
+function P(){ try{ return window.parent&&window.parent.__ocean; }catch(e){ return null; } }
+window.addEventListener('pointerdown',function(){ var o=P(); if(o) o.unlock(); },true);
+window.addEventListener('pointerup',function(){ var o=P(); if(o) o.unlock(); },true);
+window.addEventListener('touchend',function(){ var o=P(); if(o) o.unlock(); },{passive:true});
+})();</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Bubbles</title>
+<!--
+  Bubbles: soap bubbles bounce around the screen (off the edges and off each other) until every one
+  is popped. Popping a bubble splits it into three smaller ones, a few sizes down, and the smallest
+  ones move slowest and spread out, so the end of a batch feels and sounds like popping bubble
+  wrap: tap one, or swipe through a row. When the last one pops, a new batch drifts in.
+  Its own sounds go through the launcher's volume and limiter (the launcher wraps AudioContext);
+  it also runs on its own. window.__bubbles is a small hook for tests.
+-->
+<style>
+  html,body{margin:0;height:100%;background:#0c1018;overflow:hidden;touch-action:none;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #hint{position:fixed;left:0;right:0;top:max(16px,env(safe-area-inset-top));text-align:center;
+        color:rgba(255,255,255,.55);font:500 13px system-ui,-apple-system,sans-serif;z-index:2;
+        transition:opacity 1s;pointer-events:none}
+  #hint.gone{opacity:0}
+  #toast{position:fixed;left:50%;top:42%;transform:translate(-50%,-50%) scale(.8);z-index:2;pointer-events:none;
+        font:700 30px system-ui,-apple-system,sans-serif;color:#fff;text-shadow:0 2px 16px rgba(120,200,255,.6);
+        opacity:0;transition:opacity .4s,transform .5s cubic-bezier(.3,1.6,.5,1);white-space:nowrap}
+  #toast.show{opacity:.92;transform:translate(-50%,-50%) scale(1)}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="hint">tap or swipe the bubbles to pop them</div>
+<div id="toast">All popped!</div>
+<script>
+"use strict";
+const cv=document.getElementById('c'), ctx=cv.getContext('2d'), hint=document.getElementById('hint'), toast=document.getElementById('toast');
+const PREFS=window.__prefs||{};
+const TAU=Math.PI*2, rand=(a,b)=>a+Math.random()*(b-a);
+let W=0,H=0,DPR=1, clock=0;
+let bubbles=[], fx=[], RS=[60], speedK=1, popped=0, batches=0, between=false, touched=false;
+
+// ---------- soap-bubble pictures: drawn once per tint, then scaled ----------
+const SPR=192;
+const TINTS=[[110,190,255],[255,140,205],[255,214,102],[120,230,190],[180,150,255],[255,160,120]];
+function sprite(t){ const c=document.createElement('canvas'); c.width=c.height=SPR; const g=c.getContext('2d'), r=SPR/2; g.translate(r,r);
+  const body=g.createRadialGradient(0,0,0,0,0,r);
+  body.addColorStop(0,'rgba('+t+',0.12)'); body.addColorStop(0.62,'rgba('+t+',0.28)');
+  body.addColorStop(0.86,'rgba(255,255,255,0.4)'); body.addColorStop(0.965,'rgba(255,255,255,0.92)'); body.addColorStop(1,'rgba(255,255,255,0)');
+  g.fillStyle=body; g.beginPath(); g.arc(0,0,r,0,TAU); g.fill();
+  g.lineWidth=r*0.075; g.lineCap='round';   // the rainbow sheen of a soap film, in patches round the rim
+  [['rgba(255,110,200,.55)',2.3,3.3],['rgba(90,210,255,.6)',5.5,6.7],['rgba(255,225,80,.55)',0.35,1.2],['rgba(120,250,160,.45)',3.7,4.3]].forEach(([col,a0,a1])=>{
+    g.strokeStyle=col; g.beginPath(); g.arc(0,0,r*0.88,a0,a1); g.stroke(); });
+  g.fillStyle='rgba(255,255,255,.95)'; g.save(); g.rotate(-Math.PI/4); g.beginPath(); g.ellipse(0,-r*0.6,r*0.3,r*0.11,0,0,TAU); g.fill(); g.restore();
+  g.fillStyle='rgba(255,255,255,.65)'; g.beginPath(); g.arc(r*0.4,r*0.46,r*0.07,0,TAU); g.fill();
+  return c; }
+const SPRITES=TINTS.map(t=>sprite(t.join(',')));
+
+// ---------- sizes: the biggest bubbles, then each split about 0.58 as wide, down to about 15 px ----------
+function sizes(){ const m=Math.min(W,H), big=Math.max(44,Math.min(96,m*0.115)), rs=[big];
+  while(rs[rs.length-1]*0.58>=15) rs.push(rs[rs.length-1]*0.58);
+  return rs; }
+function resize(){ DPR=Math.min(window.devicePixelRatio||1,2); W=cv.clientWidth||window.innerWidth; H=cv.clientHeight||window.innerHeight;
+  cv.width=Math.round(W*DPR); cv.height=Math.round(H*DPR); ctx.setTransform(DPR,0,0,DPR,0,0);
+  speedK=Math.max(0.6,Math.min(1.25,Math.min(W,H)/760));
+  for(const b of bubbles){ if(b.in){ b.x=Math.min(Math.max(b.r,b.x),W-b.r); b.y=Math.min(Math.max(b.r,b.y),H-b.r); } } }
+window.addEventListener('resize',resize); resize();
+
+// bigger bubbles cruise a little faster; the smallest drift slowly, so a field of them can be swept like bubble wrap
+function cruise(g){ const n=RS.length-1, f=n?g/n:0; return (72-38*f)*speedK; }
+
+function newBatch(){ RS=sizes(); batches++;
+  const n=Math.max(4,Math.min(8,Math.round(W*H/(RS[0]*RS[0]*22))));
+  const tints=[...TINTS.keys()].sort(()=>Math.random()-0.5).slice(0,3);
+  for(let i=0;i<n;i++){ const r=RS[0], side=(i+batches)%4, along=rand(0.15,0.85);
+    const x=side===0?-r: side===1?W+r: along*W, y=side===2?-r: side===3?H+r: along*H;   // drift in from every side
+    const tx=W*rand(0.3,0.7), ty=H*rand(0.3,0.7), a=Math.atan2(ty-y,tx-x), s=rand(150,210)*speedK;
+    bubbles.push({x,y,tx,ty,vx:Math.cos(a)*s,vy:Math.sin(a)*s,r,g:0,tint:tints[i%tints.length],in:false,
+      immune:clock+0.15*i,born:clock+0.15*i,ph:rand(0,TAU),wf:rand(0.5,1.1),sq:0,sqa:0}); } }
+
+// ---------- sound: a bubble-wrap snap (a burst of noise through a band filter) and a short falling "pock" ----------
+let ac=null,out=null,noise=null,lastSnd=0;
+function ensureAudio(){ try{ if(!ac){ ac=new (window.AudioContext||window.webkitAudioContext)(); out=ac.createGain(); out.gain.value=0.9; out.connect(ac.destination);
+      const n=Math.floor(ac.sampleRate*0.06); noise=ac.createBuffer(1,n,ac.sampleRate); const d=noise.getChannelData(0); for(let i=0;i<n;i++) d[i]=Math.random()*2-1; }
+    if(ac.state==='suspended') ac.resume(); }catch(e){} }
+function snap(g){ if(!ac||!noise) return; const t=ac.currentTime;
+  const gap=PREFS.fewVoices?0.05:PREFS.sound==='gentle'?0.045:PREFS.sound==='soft'?0.03:0.016;   // a whole-hand slap still sounds like a few pops, not a roar
+  if(t-lastSnd<gap) return; lastSnd=t;
+  const n=RS.length-1, small=n?g/n:1;   // 0 = the biggest bubble, 1 = the smallest
+  try{
+    const src=ac.createBufferSource(); src.buffer=noise;
+    const bp=ac.createBiquadFilter(); bp.type='bandpass'; bp.frequency.value=(950+2700*small)*rand(0.86,1.14); bp.Q.value=1.3;
+    const gn=ac.createGain(); gn.gain.setValueAtTime(0.5+0.25*small,t); gn.gain.exponentialRampToValueAtTime(0.001,t+0.016+0.03*(1-small));
+    src.connect(bp); bp.connect(gn); gn.connect(out); src.start(t); src.stop(t+0.06);
+    const o=ac.createOscillator(), og=ac.createGain(), f=(170+1050*small)*rand(0.9,1.1);
+    o.type='sine'; o.frequency.setValueAtTime(f,t); o.frequency.exponentialRampToValueAtTime(f*0.55,t+0.05+0.07*(1-small));
+    og.gain.setValueAtTime(0.0001,t); og.gain.exponentialRampToValueAtTime(0.34-0.14*small,t+0.003); og.gain.exponentialRampToValueAtTime(0.0001,t+0.06+0.12*(1-small));
+    o.connect(og); og.connect(out); o.start(t); o.stop(t+0.22);
+  }catch(e){} }
+function chord(){ if(!ac) return; const t=ac.currentTime;
+  [523.25,659.25,783.99,1046.5].forEach((f,i)=>{ try{ const o=ac.createOscillator(), g=ac.createGain(); o.type='sine'; o.frequency.value=f; o.connect(g); g.connect(out);
+    const s=t+i*0.09; g.gain.setValueAtTime(0.0001,s); g.gain.exponentialRampToValueAtTime(0.13,s+0.02); g.gain.exponentialRampToValueAtTime(0.0001,s+0.5); o.start(s); o.stop(s+0.55); }catch(e){} }); }
+function buzz(ms){ if(navigator.vibrate){ try{ navigator.vibrate(ms); }catch(e){} } }
+
+// ---------- popping ----------
+function pop(b){ const i=bubbles.indexOf(b); if(i<0) return; bubbles.splice(i,1); popped++;
+  fx.push({k:'ring',x:b.x,y:b.y,r:b.r,t0:clock});
+  for(let j=0;j<8;j++){ const a=rand(0,TAU), v=rand(120,240)*(b.r/40+0.4); fx.push({k:'drop',x:b.x+Math.cos(a)*b.r*0.8,y:b.y+Math.sin(a)*b.r*0.8,vx:Math.cos(a)*v,vy:Math.sin(a)*v,s:rand(1.6,3.2),t0:clock}); }
+  snap(b.g); buzz(b.g<RS.length-1?12:7);
+  if(b.g<RS.length-1){ const r=RS[b.g+1], a0=rand(0,TAU);   // always splits into three smaller bubbles
+    for(let j=0;j<3;j++){ const a=a0+j*TAU/3+rand(-0.3,0.3), s=rand(210,290)*speedK;
+      bubbles.push({x:Math.min(Math.max(r,b.x+Math.cos(a)*b.r*0.35),W-r),y:Math.min(Math.max(r,b.y+Math.sin(a)*b.r*0.35),H-r),
+        vx:Math.cos(a)*s+b.vx*0.3,vy:Math.sin(a)*s+b.vy*0.3,r,g:b.g+1,tint:b.tint,in:true,immune:clock+0.24,born:clock,ph:rand(0,TAU),wf:rand(0.5,1.1),sq:0.25,sqa:a}); } } }
+
+const fingers=new Map();
+function at(e){ const r=cv.getBoundingClientRect(); return {x:e.clientX-r.left,y:e.clientY-r.top}; }
+// pop every bubble the finger's path since its last event passes through (fast swipes skip no bubbles)
+function sweep(a,b){ const slop=PREFS.fewVoices?14:10; let n=0; const dx=b.x-a.x, dy=b.y-a.y, L=dx*dx+dy*dy;
+  for(const u of bubbles.slice()){ if(clock<u.immune) continue;
+    const t=L?Math.max(0,Math.min(1,((u.x-a.x)*dx+(u.y-a.y)*dy)/L)):0, px=a.x+t*dx-u.x, py=a.y+t*dy-u.y;
+    if(px*px+py*py<=(u.r+slop)*(u.r+slop)){ pop(u); n++; } }
+  return n; }
+cv.addEventListener('pointerdown',e=>{ ensureAudio(); const p=at(e); fingers.set(e.pointerId,p);
+  if(!sweep(p,p)) fx.push({k:'ripple',x:p.x,y:p.y,t0:clock});   // a touch on nothing still answers
+  if(!touched){ touched=true; hint.classList.add('gone'); } });
+cv.addEventListener('pointermove',e=>{ const a=fingers.get(e.pointerId); if(!a) return; const p=at(e); sweep(a,p); fingers.set(e.pointerId,p); });
+['pointerup','pointercancel','pointerleave'].forEach(n=>cv.addEventListener(n,e=>fingers.delete(e.pointerId)));
+
+// ---------- moving: drift and wander, bounce off the edges and each other ----------
+function squash(b,nx,ny,amt){ b.sq=Math.min(0.28,Math.max(b.sq,amt)); b.sqa=Math.atan2(ny,nx); }
+function step(dt){
+  for(const b of bubbles){ if(clock<b.born) continue;
+    if(!b.in){ // still drifting in from off screen: head straight for its spot, so none wanders off for good
+      const dx=b.tx-b.x, dy=b.ty-b.y, d=Math.hypot(dx,dy)||1, sp=Math.max(140*speedK,Math.hypot(b.vx,b.vy));
+      b.vx=dx/d*sp; b.vy=dy/d*sp; b.x+=b.vx*dt; b.y+=b.vy*dt;
+      if(b.x>b.r&&b.x<W-b.r&&b.y>b.r&&b.y<H-b.r) b.in=true;
+      continue; }
+    const sp=Math.hypot(b.vx,b.vy), want=cruise(b.g), ns=sp+(want-sp)*(1-Math.exp(-1.5*dt));   // ease back to a calm cruising speed
+    if(sp>0.01){ b.vx*=ns/sp; b.vy*=ns/sp; } else { const a=rand(0,TAU); b.vx=Math.cos(a)*want; b.vy=Math.sin(a)*want; }
+    const turn=Math.sin(clock*b.wf+b.ph)*0.5*dt, c=Math.cos(turn), s=Math.sin(turn), vx=b.vx*c-b.vy*s; b.vy=b.vx*s+b.vy*c; b.vx=vx;   // wander
+    b.x+=b.vx*dt; b.y+=b.vy*dt;
+    if(b.x<b.r){ b.x=b.r; b.vx=Math.abs(b.vx); squash(b,1,0,Math.min(0.25,Math.abs(b.vx)/600)); }
+    if(b.x>W-b.r){ b.x=W-b.r; b.vx=-Math.abs(b.vx); squash(b,1,0,Math.min(0.25,Math.abs(b.vx)/600)); }
+    if(b.y<b.r){ b.y=b.r; b.vy=Math.abs(b.vy); squash(b,0,1,Math.min(0.25,Math.abs(b.vy)/600)); }
+    if(b.y>H-b.r){ b.y=H-b.r; b.vy=-Math.abs(b.vy); squash(b,0,1,Math.min(0.25,Math.abs(b.vy)/600)); }
+    b.sq*=Math.exp(-9*dt); }
+  const n=bubbles.length;
+  for(let i=0;i<n;i++){ const p=bubbles[i]; if(!p.in) continue;
+    for(let j=i+1;j<n;j++){ const q=bubbles[j]; if(!q.in) continue;
+      const dx=q.x-p.x, dy=q.y-p.y, R=p.r+q.r; if(dx>R||dx<-R||dy>R||dy<-R) continue;
+      const d2=dx*dx+dy*dy; if(d2>=R*R) continue;
+      const d=Math.sqrt(d2)||0.01, nx=dx/d, ny=dy/d, mp=p.r*p.r, mq=q.r*q.r, push=Math.min(R-d,R*0.5)*0.5;
+      p.x-=nx*push*mq/(mp+mq)*2; p.y-=ny*push*mq/(mp+mq)*2; q.x+=nx*push*mp/(mp+mq)*2; q.y+=ny*push*mp/(mp+mq)*2;
+      const vn=(q.vx-p.vx)*nx+(q.vy-p.vy)*ny;
+      if(vn<0){ const imp=-1.85*vn/(1/mp+1/mq); p.vx-=imp*nx/mp; p.vy-=imp*ny/mp; q.vx+=imp*nx/mq; q.vy+=imp*ny/mq;
+        const k=Math.min(0.18,-vn/700); squash(p,nx,ny,k); squash(q,nx,ny,k); } } }
+  for(const f of fx){ if(f.k==='drop'){ f.x+=f.vx*dt; f.y+=f.vy*dt; f.vy+=480*dt; } }
+  fx=fx.filter(f=>clock-f.t0<({ring:0.24,drop:0.4,ripple:0.6,spark:1.1})[f.k]);
+  if(!bubbles.length&&!between&&batches){ between=true; celebrate(); setTimeout(()=>{ newBatch(); between=false; },1900); } }
+
+function celebrate(){ chord(); buzz(30);
+  for(let j=0;j<26;j++){ const a=rand(0,TAU), v=rand(80,260); fx.push({k:'spark',x:W/2,y:H*0.45,vx:Math.cos(a)*v,vy:Math.sin(a)*v,t0:clock,tint:j%TINTS.length}); }
+  toast.classList.add('show'); setTimeout(()=>toast.classList.remove('show'),1500); }
+
+// ---------- drawing ----------
+let bg=null,bgW=0,bgH=0;
+function background(){ if(!bg||bgW!==W||bgH!==H){ bg=ctx.createRadialGradient(W*0.5,H*0.35,0,W*0.5,H*0.5,Math.hypot(W,H)*0.65); bg.addColorStop(0,'#24364f'); bg.addColorStop(1,'#0a0e17'); bgW=W; bgH=H; }
+  ctx.fillStyle=bg; ctx.fillRect(0,0,W,H); }
+function draw(){
+  background();
+  const few=bubbles.length<=4&&bubbles.length>0;   // the last few glow a little, so they're easy to find
+  for(const b of bubbles){ if(clock<b.born) continue;
+    const age=clock-b.born, grow=Math.min(1,0.4+age/0.2*0.6), r=b.r*grow*(1+0.02*Math.sin(clock*3+b.ph));
+    if(few){ const k=0.5+0.5*Math.sin(clock*4+b.ph), g=ctx.createRadialGradient(b.x,b.y,r*0.6,b.x,b.y,r*1.9);
+      g.addColorStop(0,'rgba('+TINTS[b.tint].join(',')+','+(0.18+0.18*k)+')'); g.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle=g; ctx.beginPath(); ctx.arc(b.x,b.y,r*1.9,0,TAU); ctx.fill(); }
+    ctx.save(); ctx.translate(b.x,b.y);
+    if(b.sq>0.005){ ctx.rotate(b.sqa); ctx.scale(1-b.sq,1+b.sq*0.8); ctx.rotate(-b.sqa); }   // squash against what it hit
+    const w=0.035*Math.sin(clock*2.2+b.ph); ctx.scale(1+w,1-w);
+    ctx.drawImage(SPRITES[b.tint],-r,-r,r*2,r*2); ctx.restore(); }
+  for(const f of fx){ const t=clock-f.t0;
+    if(f.k==='ring'){ const p=t/0.24; ctx.globalAlpha=0.85*(1-p); ctx.strokeStyle='#fff'; ctx.lineWidth=2.5*(1-p)+0.5; ctx.beginPath(); ctx.arc(f.x,f.y,f.r*(1+0.45*p),0,TAU); ctx.stroke(); }
+    else if(f.k==='drop'){ ctx.globalAlpha=Math.max(0,1-t/0.4); ctx.fillStyle='#e8f6ff'; ctx.beginPath(); ctx.arc(f.x,f.y,f.s,0,TAU); ctx.fill(); }
+    else if(f.k==='ripple'){ const p=t/0.6; ctx.globalAlpha=0.35*(1-p); ctx.strokeStyle='#bfe3ff'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(f.x,f.y,8+40*p,0,TAU); ctx.stroke(); }
+    else if(f.k==='spark'){ const p=t/1.1; ctx.globalAlpha=Math.max(0,1-p); ctx.fillStyle='rgb('+TINTS[f.tint].join(',')+')'; ctx.beginPath(); ctx.arc(f.x+f.vx*t,f.y+f.vy*t+90*t*t,3*(1-p)+1,0,TAU); ctx.fill(); } }
+  ctx.globalAlpha=1; }
+
+let last=performance.now();
+function frame(now){ const dt=Math.min(0.05,(now-last)/1000); last=now; clock+=dt; step(dt); draw(); requestAnimationFrame(frame); }
+newBatch(); requestAnimationFrame(frame);
+
+// for tests: where the bubbles are, and how many have popped
+window.__bubbles={ count:()=>bubbles.length, popped:()=>popped, batches:()=>batches, sizes:()=>RS.slice(),
+  spots:()=>bubbles.filter(b=>b.in&&clock>=b.immune).map(b=>({x:b.x,y:b.y,r:b.r,g:b.g})),
+  all:()=>bubbles.map(b=>({x:Math.round(b.x),y:Math.round(b.y),r:Math.round(b.r),in:b.in,waiting:clock<b.born})) };
+</script></body></html>
