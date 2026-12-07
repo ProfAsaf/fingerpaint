@@ -18,7 +18,8 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.map((k) => (k === CACHE ? null : caches.delete(k))));  // drop old versions
+    // other games on profasaf.github.io share this cache storage, so only this game's own old caches are deleted
+    await Promise.all(keys.map((k) => (k === CACHE || !k.startsWith('fingerpaint-') ? null : caches.delete(k))));  // drop old versions
     await self.clients.claim();
   })());
 });
